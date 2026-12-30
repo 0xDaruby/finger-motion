@@ -1,5 +1,15 @@
-import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+import { watchFrames } from './watch-frames.js';
 import { OneEuro, clamp } from './filters.js';
+
+const GESTURES = new Map([
+  ['Closed_Fist', 'Closed fist'],
+  ['Open_Palm', 'Open palm'],
+  ['Pointing_Up', 'Pointing up'],
+  ['Thumb_Down', 'Thumbs down'],
+  ['Thumb_Up', 'Thumbs up'],
+  ['Victory', 'Peace sign'],
+  ['ILoveYou', 'I love you'],
+]);
 
 const PALM = [0, 5, 9, 13, 17];
 const TIPS = [4, 8, 12, 16, 20];
@@ -54,14 +64,13 @@ function openness(w) {
 class Track {
   constructor(d, now) {
     this.t = now;
-    this.seen = now;
-    this.fx = new OneEuro(1.5, 0.012);
-    this.fy = new OneEuro(1.5, 0.012);
+    this.fx = new OneEuro(1.6, 0.024, 2);
+    this.fy = new OneEuro(1.6, 0.024, 2);
     this.fs = new OneEuro(0.8, 0.003);
     this.fo = new OneEuro(2.5, 2.0);
     this.ftx = new OneEuro(2.5, 0.02);
     this.fty = new OneEuro(2.5, 0.02);
-    this.hist = [];
+    this.pending = null;
     this.fingers = d.fingers;
     this.vx = this.vy = this.twist = this.openRate = 0;
     this.tipX = this.tipY = this.angle = null;
@@ -70,18 +79,31 @@ class Track {
 
   update(d, now) {
     const dt = Math.max(1 / 120, (now - this.t) / 1000);
-    this.t = this.seen = now;
+    this.t = now;
+    this.seen = performance.now(); // Grace periods start when the result arrives.
+    this.gesture = d.gesture;
     this.rawX = d.x;
     this.rawY = d.y;
-    this.pts = d.pts;
+    // Smooth small landmark noise while following fast movement closely.
+    const previous = this.pts;
+    this.pts = d.pts.map((p, i) => {
+      if (!previous) return p;
+      const old = previous[i];
+      const speed = dist2(p, old) / (dt * Math.max(d.size, 20));
+      const weight = 1 - Math.exp(-(13 + 25 * speed) * dt);
+      return { x: old.x + weight * (p.x - old.x), y: old.y + weight * (p.y - old.y) };
+    });
     this.x = this.fx.filter(d.x, dt);
     this.y = this.fy.filter(d.y, dt);
     this.size = this.fs.filter(d.size, dt);
 
-    // Debounce: the finger count switches only after 3 identical frames in a row.
-    this.hist.push(d.fingers);
-    if (this.hist.length > 3) this.hist.shift();
-    if (this.hist.length === 3 && this.hist.every((v) => v === d.fingers)) this.fingers = d.fingers;
+    // Confirm a pose over time so slower cameras do not need three frames.
+    if (d.fresh && this.pending !== d.fingers) {
+      this.pending = d.fingers;
+      this.pendingSince = now;
+    } else if (d.fresh && now - this.pendingSince >= 50) {
+      this.fingers = d.fingers;
+    }
 
     const open = this.fo.filter(d.open, dt);
     if (this.open !== undefined) this.openRate += 0.5 * ((open - this.open) / dt - this.openRate);
@@ -104,18 +126,7 @@ class Track {
  * Starts hand tracking on the video. Returns read(now) -> { lead, tool, hands }.
  * The first hand to enter the frame becomes the lead; the second one is the tool.
  */
-export async function startTracking(video, view) {
-  const base = import.meta.env.BASE_URL;
-  const fileset = await FilesetResolver.forVisionTasks(`${base}wasm`);
-  const landmarker = await HandLandmarker.createFromOptions(fileset, {
-    baseOptions: { modelAssetPath: `${base}models/hand_landmarker.task`, delegate: 'GPU' },
-    runningMode: 'VIDEO',
-    numHands: 2,
-    minHandDetectionConfidence: 0.6,
-    minHandPresenceConfidence: 0.6,
-    minTrackingConfidence: 0.6,
-  });
-
+export async function startTracking(video, view, onError) {
   let lead = null;
   let tool = null;
 
@@ -127,7 +138,8 @@ export async function startTracking(video, view) {
     return { x: (view.W - dw) / 2 + (1 - lm.x) * dw, y: (view.H - dh) / 2 + lm.y * dh };
   }
 
-  function measure(lm, world) {
+  function measure(lm, world, fresh, category) {
+    const gesture = category?.score >= 0.6 ? GESTURES.get(category.categoryName) : undefined;
     const pts = lm.map(toPx);
     let x = 0;
     let y = 0;
@@ -140,6 +152,8 @@ export async function startTracking(video, view) {
       x,
       y,
       size: Math.max(dist2(pts[0], pts[9]), dist2(pts[5], pts[17]) * 1.3),
+      fresh,
+      gesture,
       fingers: countFingers(world),
       open: openness(world),
       angle: Math.atan2(pts[9].y - pts[0].y, pts[9].x - pts[0].x),
@@ -149,11 +163,23 @@ export async function startTracking(video, view) {
   const gap = (tr, d) => Math.hypot(d.x - tr.rawX, d.y - tr.rawY);
   const near = (tr, d) => gap(tr, d) < Math.max(view.W * 0.25, tr.size * 3);
 
+  let completed = 0;
+  let detections = 0;
+  let modelFps;
+  let sampleStart = performance.now();
+  let trackingFps = 0;
   function process(result, now) {
-    const dets = result.landmarks.map((lm, i) => measure(lm, result.worldLandmarks[i]));
+    if (result.fresh) detections++;
+    if (result.landmarks.length) completed++;
+    const dets = result.landmarks.map((lm, i) => measure(lm, result.worldLandmarks[i], result.fresh, result.gestures[i]?.[0]));
 
     // Keep identities by position: MediaPipe does not give stable hand ids.
-    if (lead && tool && dets.length === 2) {
+    if (lead && tool && dets.length === 1) {
+      const [d] = dets;
+      const closest = gap(tool, d) < gap(lead, d) ? tool : lead;
+      if (near(closest, d)) closest.update(d, now);
+      dets.length = 0;
+    } else if (lead && tool && dets.length === 2) {
       const [a, b] = dets;
       const straight = gap(lead, a) + gap(tool, b) <= gap(lead, b) + gap(tool, a);
       lead.update(straight ? a : b, now);
@@ -181,19 +207,23 @@ export async function startTracking(video, view) {
     }
   }
 
-  const onFrame = () => {
-    const now = performance.now();
-    if (video.videoWidth) process(landmarker.detectForVideo(video, now), now);
-    video.requestVideoFrameCallback(onFrame);
-  };
-  video.requestVideoFrameCallback(onFrame);
+  const mode = await watchFrames(video, process, onError);
 
   return {
     read(now) {
+      if (now - sampleStart >= 1000) {
+        trackingFps = Math.round(completed * 1000 / (now - sampleStart));
+        modelFps = Math.round(detections * 1000 / (now - sampleStart));
+        detections = 0;
+        completed = 0;
+        sampleStart = now;
+      }
       expire(now);
       return {
-        lead: lead && { x: lead.x, y: lead.y, size: lead.size, fingers: lead.fingers },
+        trackingFps, modelFps, backend: mode.name,
+        lead: lead && { x: lead.x, y: lead.y, size: lead.size, fingers: lead.fingers, gesture: lead.gesture },
         tool: tool && {
+          gesture: tool.gesture,
           open: tool.open,
           openRate: tool.openRate,
           vx: tool.vx,
@@ -201,7 +231,7 @@ export async function startTracking(video, view) {
           twist: tool.twist,
           fresh: now - tool.seen < 120,
         },
-        hands: [lead, tool].filter(Boolean).map((tr) => tr.pts),
+        hands: [lead, tool].map((tr) => tr && now - tr.seen < 150 ? tr.pts : null),
       };
     },
   };

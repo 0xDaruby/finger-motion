@@ -3,11 +3,11 @@ import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 
-const RING = 120; // perimeter samples; divisible by 1..5 so corners stay sharp
+const RING = 60; // perimeter samples; divisible by 1..5 so corners stay sharp
 const PILLARS = 5;
 const HALF_H = 0.7;
-const GHOSTS = 10;
-const GHOST_STEP = 0.4; // frames of history between neighbouring ghosts (sub-frame, so the trail is dense)
+const GHOSTS = 6;
+const GHOST_STEP = 4 / GHOSTS; // frames of history between neighbouring ghosts (sub-frame, so the trail is dense)
 const MORPH_K = 240; // per-vertex spring: underdamped, so the outline wobbles into the new shape
 const MORPH_C = 15;
 

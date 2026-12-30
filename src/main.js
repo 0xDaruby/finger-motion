@@ -6,8 +6,8 @@ import { clamp, smoothstep } from './filters.js';
 const CFG = {
   hover: 2.3, // figure hovers this many palm lengths above the palm centre
   radius: 0.8, // figure radius in palm lengths at scale 1
-  followK: 180, // position spring: stiff enough to feel responsive...
-  followC: 16, // ...underdamped enough to trail and overshoot a little
+  followK: 780, // position spring: stiff enough to feel responsive...
+  followC: 46, // ...underdamped enough to trail and overshoot a little
   gravity: 1400, // px/s^2, pulls the figure down once the lead hand is gone
   scaleMin: 0.35,
   scaleMax: 3.2,
@@ -34,7 +34,7 @@ const figure = createFigure(scene);
 function resize() {
   view.W = innerWidth;
   view.H = innerHeight;
-  const dpr = Math.min(devicePixelRatio, 2);
+  const dpr = Math.min(devicePixelRatio, 1.5);
   renderer.setPixelRatio(dpr);
   renderer.setSize(view.W, view.H, false);
   skeleton.width = view.W * dpr;
@@ -163,9 +163,13 @@ const BONES = [
   [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
 ];
 
+let previousHands = [];
 function drawHands(hands) {
+  if (hands.length === previousHands.length && hands.every((pts, i) => pts === previousHands[i])) return;
+  previousHands = hands;
   sk.clearRect(0, 0, view.W, view.H);
   hands.forEach((pts, i) => {
+    if (!pts) return;
     sk.strokeStyle = sk.fillStyle = i === 0 ? 'rgba(125,249,255,0.45)' : 'rgba(255,107,214,0.45)';
     sk.lineWidth = 1;
     sk.beginPath();
@@ -208,7 +212,7 @@ function demoInput(t) {
 async function openCamera() {
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: false,
-    video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } },
+    video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } },
   });
   video.srcObject = stream;
   await video.play();
@@ -216,17 +220,27 @@ async function openCamera() {
 
 async function main() {
   let read;
+  let stopped = false;
   if (new URLSearchParams(location.search).has('demo')) {
     read = (now) => demoInput(now / 1000);
   } else {
-    const [, tracker] = await Promise.all([openCamera(), startTracking(video, view)]);
+    await openCamera();
+    const tracker = await startTracking(video, view, (error) => {
+      console.error(error);
+      stopped = true;
+      statusEl.style.opacity = 1;
+      statusEl.textContent = 'Hand tracking stopped. Refresh to retry.';
+    });
     read = tracker.read;
   }
 
+  statusEl.textContent = 'Hold your hand up to the camera';
   let last = performance.now();
-  let fps = 60;
+  let sampleStart = last;
   let frame = 0;
+  let wasVisible = false;
   function loop(now) {
+    if (stopped) return;
     requestAnimationFrame(loop);
     const rawDt = (now - last) / 1000;
     last = now;
@@ -234,18 +248,38 @@ async function main() {
     // Substeps keep the springs stable when a frame is dropped.
     const dt = Math.min(rawDt, 0.05);
     const n = Math.max(1, Math.ceil(dt / (1 / 120)));
-    for (let i = 0; i < n; i++) step(input, dt / n, now / 1000 - dt + ((i + 1) * dt) / n);
-    present(dt);
-    renderer.render(scene, camera);
+    if (input.lead || visibility > 0.01) {
+      for (let i = 0; i < n; i++) step(input, dt / n, now / 1000 - dt + ((i + 1) * dt) / n);
+      present(dt);
+      renderer.render(scene, camera);
+      wasVisible = true;
+    } else if (wasVisible) {
+      renderer.clear();
+      poses.length = 0;
+      omega.set(0, 0, 0);
+      wasVisible = false;
+    }
     drawHands(input.hands);
 
-    fps += (1 / Math.max(rawDt, 1e-3) - fps) * 0.05;
-    if (frame++ % 10 === 0) {
-      statusEl.style.opacity = input.lead ? 0 : 1;
-      statusEl.textContent = 'Покажите руку в кадр';
-      hud.textContent = input.lead
-        ? `ведущая рука: ${input.lead.fingers} · вторая рука: ${input.tool ? `масштаб ×${scale.toFixed(2)}` : 'нет'} · ${fps.toFixed(0)} fps`
-        : `${fps.toFixed(0)} fps`;
+    statusEl.style.opacity = input.lead ? 0 : 1;
+    frame++;
+    if (now - sampleStart >= 500) {
+      const fps = frame * 1000 / (now - sampleStart);
+      frame = 0;
+      sampleStart = now;
+      const rates = ['Render ' + Math.round(fps) + ' fps'];
+      if (input.trackingFps != null) {
+        rates.unshift(input.backend);
+        rates.push('Tracking ' + input.trackingFps + ' fps', 'Model ' + (input.modelFps ?? 0) + ' fps');
+      }
+      const lines = [];
+      if (input.lead) {
+        const lead = input.lead.gesture || 'Hand detected';
+        const second = input.tool ? (input.tool.gesture || 'Hand detected') + ' · scale ×' + scale.toFixed(2) : 'Not detected';
+        lines.push('Lead: ' + lead + ' · Fingers raised: ' + input.lead.fingers, 'Second hand: ' + second);
+      }
+      lines.push(rates.join(' · '));
+      hud.textContent = lines.join('\n');
     }
   }
   requestAnimationFrame(loop);
@@ -256,6 +290,6 @@ main().catch((err) => {
   statusEl.style.opacity = 1;
   statusEl.textContent =
     err.name === 'NotAllowedError'
-      ? 'Нет доступа к камере. Разрешите камеру для этой страницы и обновите её.'
-      : `Не удалось запустить: ${err.message}`;
+      ? 'Camera access blocked. Allow camera access for this site, then refresh the page.'
+      : `Could not start hand tracking: ${err.message}`;
 });

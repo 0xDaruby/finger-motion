@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -33,6 +33,9 @@
         position: fixed;
         left: 20px;
         bottom: 18px;
+        right: 20px;
+        white-space: pre-line;
+        line-height: 1.55;
         font-size: 13px;
         letter-spacing: 0.02em;
         opacity: 0.75;
@@ -57,7 +60,7 @@
     <video id="cam" autoplay playsinline muted></video>
     <canvas id="skeleton"></canvas>
     <canvas id="scene"></canvas>
-    <div id="status">Загрузка модели и камеры…</div>
+    <div id="status">Loading the hand tracking model and starting the camera…</div>
     <div id="hud"></div>
     <script type="module" src="/src/main.js"></script>
   </body>
